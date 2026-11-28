@@ -1360,6 +1360,11 @@ def handle_plain_http(client_sock, method, path, headers, body):
     from urllib.parse import urlparse as _up
     _parsed = _up(url)
     real_path = _parsed.path + (("?" + _parsed.query) if _parsed.query else "")
+    # Strip null bytes from binary-patched URL (global-metadata.dat padding)
+    if "%00" in real_path:
+        clean = real_path.replace("%00", "")
+        plog(f"NULL_STRIP: {real_path[:60]} → {clean[:60]}")
+        real_path = clean
     # Strip /j/cfg/ prefix injected by global-metadata.dat URL patch
     if real_path.startswith("/j/cfg/"):
         real_path = "/" + real_path[7:].lstrip("/")
