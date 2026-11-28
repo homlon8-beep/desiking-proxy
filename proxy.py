@@ -1460,6 +1460,133 @@ def handle_plain_http(client_sock, method, path, headers, body):
         except: pass
 
 
+# ─── TLS DIRECT (Frida-redirected game WS connections) ───────────────────────
+def _parse_sni(raw: bytes) -> str:
+    """Extract SNI hostname from TLS ClientHello bytes."""
+    try:
+        if len(raw) < 43 or raw[0] != 0x16 or raw[5] != 0x01:
+            return ""
+        idx = 11 + 32  # skip record(5) + hs_type(1) + hs_len(3) + version(2) + random(32)
+        if idx >= len(raw): return ""
+        idx += 1 + raw[idx]           # session_id
+        if idx + 2 > len(raw): return ""
+        idx += 2 + struct.unpack(">H", raw[idx:idx+2])[0]  # cipher suites
+        if idx >= len(raw): return ""
+        idx += 1 + raw[idx]           # compression
+        if idx + 2 > len(raw): return ""
+        end = idx + 2 + struct.unpack(">H", raw[idx:idx+2])[0]
+        idx += 2
+        while idx + 4 <= end:
+            ext_type = struct.unpack(">H", raw[idx:idx+2])[0]
+            ext_len  = struct.unpack(">H", raw[idx+2:idx+4])[0]
+            idx += 4
+            if ext_type == 0 and idx + 5 <= end:
+                name_len = struct.unpack(">H", raw[idx+3:idx+5])[0]
+                return raw[idx+5:idx+5+name_len].decode("ascii", errors="replace")
+            idx += ext_len
+    except Exception:
+        pass
+    return ""
+
+
+def handle_tls_direct(client_sock, peeked_raw: bytes, host: str, port: int):
+    """
+    Handle a TLS connection that arrived directly (not via CONNECT).
+    Used for game WebSocket traffic redirected here by the Frida hook in the APK.
+    Mirrors handle_connect but wraps client TLS using the peeked bytes.
+    """
+    wlog(f"TLS_DIRECT {host}:{port} — game WS via Frida redirect")
+    try:
+        raw_remote = create_connection_ipv4(host, port, timeout=15)
+    except Exception as e:
+        plog(f"TLS_DIRECT connect fail {host}: {e}")
+        try: client_sock.close()
+        except: pass
+        return
+
+    rctx = ssl.create_default_context()
+    rctx.check_hostname = False
+    rctx.verify_mode = ssl.CERT_NONE
+    try:
+        remote_ssl = rctx.wrap_socket(raw_remote, server_hostname=host)
+    except Exception as e:
+        plog(f"TLS_DIRECT remote TLS fail {host}: {e}")
+        raw_remote.close(); client_sock.close()
+        return
+
+    crt, key = get_host_cert(host)
+    cctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    cctx.load_cert_chain(crt, key)
+    client_ssl = _wrap_with_peeked(client_sock, peeked_raw, cctx)
+    if client_ssl is None:
+        remote_ssl.close()
+        return
+
+    remote_write_lock = threading.Lock()
+    ws_upgraded = [False]
+
+    def fwd_cs():
+        try:
+            while True:
+                data = client_ssl.recv(65536)
+                if not data: break
+                if not ws_upgraded[0] and b"Upgrade: websocket" in data:
+                    plog(f"TLS_DIRECT WS_UPGRADE_REQ → {host}")
+                with remote_write_lock:
+                    remote_ssl.sendall(data)
+        except OSError: pass
+        except Exception as e: plog(f"TLS_DIRECT fwd_cs {host}: {e}")
+        finally:
+            try: client_ssl.close()
+            except: pass
+            try: remote_ssl.close()
+            except: pass
+
+    def fwd_sc():
+        try:
+            while True:
+                data = remote_ssl.recv(65536)
+                if not data: break
+                if not ws_upgraded[0] and b"101 Switching" in data:
+                    ws_upgraded[0] = True
+                    plog(f"TLS_DIRECT WS_UPGRADED ← {host} — intercepting dice frames")
+                if ws_upgraded[0]:
+                    result, inject_token = process_raw("S→C", data)
+                else:
+                    result, inject_token = data, -1
+                    try:
+                        text = data.decode("utf-8", errors="replace")
+                        new_text, _ = analyze_text("S→C", text)
+                        if new_text != text:
+                            result = new_text.encode("utf-8", errors="replace")
+                    except Exception: pass
+                try:
+                    client_ssl.sendall(result)
+                except OSError: break
+                if inject_token >= 0:
+                    time.sleep(0.08)
+                    inject_pkt = build_user_action_pkt(inject_token, forced_dice=G.forced_dice)
+                    with remote_write_lock:
+                        try:
+                            remote_ssl.sendall(inject_pkt)
+                            plog(f"TLS_DIRECT INJECTED token={inject_token} → {host}")
+                            wlog(f"AUTO-PLAY: token={inject_token} injected via Frida WS")
+                        except OSError as e:
+                            plog(f"TLS_DIRECT INJECT FAIL: {e}")
+        except OSError: pass
+        except Exception as e: plog(f"TLS_DIRECT fwd_sc {host}: {e}")
+        finally:
+            try: remote_ssl.close()
+            except: pass
+            try: client_ssl.close()
+            except: pass
+
+    t_cs = threading.Thread(target=fwd_cs, daemon=True)
+    t_sc = threading.Thread(target=fwd_sc, daemon=True)
+    t_cs.start(); t_sc.start()
+    t_cs.join(); t_sc.join()
+
+
 # ─── CLIENT HANDLER ───────────────────────────────────────────────────────────
 def handle_client(client_sock):
     peer = "?"
@@ -1476,27 +1603,27 @@ def handle_client(client_sock):
         raw = chunk
 
         # ── TLS ClientHello detection ─────────────────────────────────────────
-        # If Unity sends https:// direct to our plain port (TLS record 0x16 0x03)
+        # If game sends TLS direct to port 8888 (via Frida getaddrinfo redirect)
         if len(raw) >= 3 and raw[0] == 0x16 and raw[1] == 0x03:
-            plog(f"NEW_CONN TLS_DIRECT from {peer} — unwrapping as json.ludokingapi.com")
-            # Wrap the socket with our fake cert for json.ludokingapi.com
-            crt_path, key_path = get_host_cert("json.ludokingapi.com")
+            sni = _parse_sni(raw)
+            plog(f"NEW_CONN TLS_DIRECT from {peer} SNI={sni}")
+            # Game WebSocket hosts (redirected here by Frida hook) → full MITM relay
+            if sni and should_bump(sni):
+                handle_tls_direct(client_sock, raw, sni, 443)
+                return
+            # Config/API hosts → unwrap TLS then handle as plain HTTP
+            host = sni or "json.ludokingapi.com"
+            crt_path, key_path = get_host_cert(host)
             cctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
             cctx.load_cert_chain(crt_path, key_path)
-            # We already have raw data — we need to "unread" it.
-            # Use socket tricks: wrap with a PeekSocket shim first
-            # Simpler: just return the first chunk back via a patched recv
             client_sock = _wrap_with_peeked(client_sock, raw, cctx)
             if client_sock is None: return
-            # Now read HTTP from the TLS socket
             raw = b""
             while b"\r\n\r\n" not in raw:
                 chunk = client_sock.recv(8192)
                 if not chunk: return
                 raw += chunk
                 if len(raw) > 65536: return
-            # Inject Host header so handle_plain_http knows real target
-            # Insert it at top of raw so parse works
         else:
             plog(f"NEW_CONN PLAIN from {peer} first={raw[:6]!r}")
             while b"\r\n\r\n" not in raw:
